@@ -250,8 +250,19 @@ func templateFromPortfile(pkg Package, portfile string) (string, error) {
 		return "", err
 	}
 	portfile = setupPattern.ReplaceAllString(portfile, "$before{{.Version}}$after")
+	hasGoVendors := goVendorsPattern.MatchString(portfile)
 	portfile = goVendorsPattern.ReplaceAllString(portfile, "{{.GoVendors}}")
 	portfile = checksumsPattern.ReplaceAllString(portfile, "{{.Checksums}}")
+	if !hasGoVendors {
+		const checksumsPlaceholder = "{{.Checksums}}"
+		const goVendorsBlock = "{{if .GoVendors}}\n\n{{.GoVendors}}{{end}}"
+		if idx := strings.Index(portfile, checksumsPlaceholder); idx != -1 {
+			end := idx + len(checksumsPlaceholder)
+			portfile = portfile[:end] + goVendorsBlock + portfile[end:]
+		} else {
+			portfile = strings.TrimRight(portfile, "\n") + goVendorsBlock + "\n"
+		}
+	}
 	return portfile, nil
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"testing"
+	"text/template"
 )
 
 func TestGenerate(t *testing.T) {
@@ -131,6 +132,171 @@ require (
                         size    38793782`
 
 	if out != expected {
+		t.Fatalf("unexpected output:\n--- got ---\n%s\n--- want ---\n%s", out, expected)
+	}
+}
+
+func TestTemplateFromPortfileWithoutGoVendors(t *testing.T) {
+	pkg := Package{
+		Id:         "github.com/example/app",
+		ResolvedId: "github.com/example/app",
+		Version:    "v1.2.0",
+	}
+
+	tests := []struct {
+		name      string
+		portfile  string
+		goVendors string
+		expected  string
+	}{
+		{
+			name: "inserts go.vendors after checksums when dependencies exist",
+			portfile: `go.setup            github.com/example/app 1.0.0 v
+
+checksums           rmd160  old \
+                    sha256  old \
+                    size    100
+
+destroot {
+    xinstall -m 0755 ${worksrcpath}/${name} ${destroot}${prefix}/bin/
+}
+`,
+			goVendors: "go.vendors          example.com/dep \\\n                        lock    v0.1.0",
+			expected: `go.setup            github.com/example/app 1.2.0 v
+
+checksums           new_checksums
+
+go.vendors          example.com/dep \
+                        lock    v0.1.0
+
+destroot {
+    xinstall -m 0755 ${worksrcpath}/${name} ${destroot}${prefix}/bin/
+}
+`,
+		},
+		{
+			name: "omits go.vendors and extra blank lines when no dependencies exist",
+			portfile: `go.setup            github.com/example/app 1.0.0 v
+
+checksums           rmd160  old \
+                    sha256  old \
+                    size    100
+
+destroot {
+    xinstall -m 0755 ${worksrcpath}/${name} ${destroot}${prefix}/bin/
+}
+`,
+			goVendors: "",
+			expected: `go.setup            github.com/example/app 1.2.0 v
+
+checksums           new_checksums
+
+destroot {
+    xinstall -m 0755 ${worksrcpath}/${name} ${destroot}${prefix}/bin/
+}
+`,
+		},
+		{
+			name: "appends go.vendors when neither go.vendors nor checksums exists",
+			portfile: `go.setup            github.com/example/app 1.0.0 v
+`,
+			goVendors: "go.vendors          example.com/dep \\\n                        lock    v0.1.0",
+			expected: `go.setup            github.com/example/app 1.2.0 v
+
+go.vendors          example.com/dep \
+                        lock    v0.1.0
+`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmplate, err := templateFromPortfile(pkg, tc.portfile)
+			if err != nil {
+				t.Fatalf("templateFromPortfile failed: %v", err)
+			}
+			tplt := template.Must(template.New("portfile").Parse(tmplate))
+			var buf bytes.Buffer
+			err = tplt.Execute(&buf, map[string]string{
+				"Version":   "1.2.0",
+				"Checksums": "checksums           new_checksums",
+				"GoVendors": tc.goVendors,
+			})
+			if err != nil {
+				t.Fatalf("template execute failed: %v", err)
+			}
+			if buf.String() != tc.expected {
+				t.Fatalf("unexpected output:\n--- got ---\n%s\n--- want ---\n%s", buf.String(), tc.expected)
+			}
+		})
+	}
+}
+
+func TestUpdateWithoutGoVendors(t *testing.T) {
+	oldPortfile := `# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+PortGroup           golang 1.0
+
+go.setup            github.com/golang/mod 0.34.0 v
+categories
+maintainers
+license
+
+description
+
+long_description
+
+checksums           rmd160  0000000000000000000000000000000000000000 \
+                    sha256  0000000000000000000000000000000000000000000000000000000000000000 \
+                    size    12345
+
+destroot {
+    xinstall -m 0755 ${worksrcpath}/${name} ${destroot}${prefix}/bin/
+}
+`
+	pkg, err := newPackage("github.com/golang/mod", "v0.35.0")
+	if err != nil {
+		t.Fatalf("newPackage failed: %v", err)
+	}
+	tmplate, err := templateFromPortfile(pkg, oldPortfile)
+	if err != nil {
+		t.Fatalf("templateFromPortfile failed: %v", err)
+	}
+	out, err := generateOne(pkg, tmplate, "")
+	if err != nil {
+		t.Fatalf("generateOne failed: %v", err)
+	}
+	expected := `# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+PortGroup           golang 1.0
+
+go.setup            github.com/golang/mod 0.35.0 v
+categories
+maintainers
+license
+
+description
+
+long_description
+
+checksums           ${distname}${extract.suffix} \
+                        rmd160  4f0799514346692c4b4e5d43965cd27b35e31888 \
+                        sha256  2267c3c122d5079e51869803d23beae9a80f924637020cbdd5cadafa9b46ec5a \
+                        size    126356
+
+go.vendors          golang.org/x/tools \
+                        lock    v0.43.0 \
+                        rmd160  b377118e8dad709371911d0d4dafc81449b4cfc1 \
+                        sha256  8a769c286f139902573535c395226b82e8469cbc4f1a07dcdb1bc728d393e74b \
+                        size    8386374
+
+destroot {
+    xinstall -m 0755 ${worksrcpath}/${name} ${destroot}${prefix}/bin/
+}
+`
+	if !bytes.Equal(out, []byte(expected)) {
 		t.Fatalf("unexpected output:\n--- got ---\n%s\n--- want ---\n%s", out, expected)
 	}
 }
