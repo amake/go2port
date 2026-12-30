@@ -2,9 +2,111 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 	"text/template"
+
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/sumdb/dirhash"
 )
+
+func TestResolveLegacyModules(t *testing.T) {
+	goMod := []byte(`module example.test/app
+
+go 1.16
+
+require example.test/tool v1.0.0
+`)
+	metadataMod := "module example.test/metadata\n\ngo 1.16\n"
+	const v100 = `{"Version":"v1.0.0","Time":"2024-01-01T00:00:00Z"}`
+	const v110 = `{"Version":"v1.1.0","Time":"2024-02-01T00:00:00Z"}`
+	proxyFiles := map[string]string{
+		"/example.test/tool/@v/v1.0.0.mod": `module example.test/tool
+
+go 1.16
+
+require (
+	example.test/indirect v1.1.0
+	example.test/metadata v1.0.0
+)
+`,
+		"/example.test/indirect/@v/v1.1.0.mod":  "module example.test/indirect\n\ngo 1.16\n",
+		"/example.test/metadata/@v/v1.0.0.mod":  metadataMod,
+		"/example.test/tool/@v/v1.0.0.info":     v100,
+		"/example.test/indirect/@v/v1.1.0.info": v110,
+		"/example.test/metadata/@v/v1.0.0.info": v100,
+	}
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if data, ok := proxyFiles[r.URL.Path]; ok {
+			io.WriteString(w, data)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer proxy.Close()
+	t.Setenv("GOPROXY", proxy.URL)
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GONOPROXY", "none")
+	t.Setenv("GOMODCACHE", t.TempDir())
+
+	file, err := modfile.Parse("go.mod", goMod, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadataSum, err := dirhash.Hash1([]string{"go.mod"}, func(string) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(metadataMod)), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const archiveSum = "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	goSum := []byte(fmt.Sprintf(`example.test/indirect v1.0.0 %[1]s
+example.test/indirect v1.3.0 %[1]s
+example.test/metadata v1.0.0/go.mod %[2]s
+`, archiveSum, metadataSum))
+
+	for _, tc := range []struct {
+		name string
+		sums []byte
+		want []Dependency
+	}{
+		{
+			name: "selects indirectly required version and ignores metadata-only entries",
+			sums: goSum,
+			want: []Dependency{
+				{Name: "example.test/tool", Version: "v1.0.0"},
+				{Name: "example.test/indirect", Version: "v1.1.0"},
+			},
+		},
+		{
+			name: "resolves the selected graph without go.sum",
+			want: []Dependency{
+				{Name: "example.test/tool", Version: "v1.0.0"},
+				{Name: "example.test/metadata", Version: "v1.0.0"},
+				{Name: "example.test/indirect", Version: "v1.1.0"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			modules, err := resolveLegacyModules(goMod, tc.sums, file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := dependenciesFromModules(modules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("dependencies = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestGenerate(t *testing.T) {
 	pkg, err := newPackage("github.com/golang/mod", "v0.35.0")
@@ -68,9 +170,13 @@ require (
 	software.sslmate.com/src/go-pkcs12 v0.7.0
 )
 `)
-	deps, err := readGoMod(goMod)
+	file, err := modfile.Parse("go.mod", goMod, nil)
 	if err != nil {
-		t.Fatalf("readGoMod failed: %v", err)
+		t.Fatalf("modfile.Parse failed: %v", err)
+	}
+	deps, err := dependenciesFromModules(moduleRequirements(file))
+	if err != nil {
+		t.Fatalf("dependenciesFromModules failed: %v", err)
 	}
 
 	out := goVendors(deps)

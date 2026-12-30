@@ -3,14 +3,17 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	goversion "go/version"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -560,44 +563,135 @@ func rawFileUrl(pkg Package, dir string, file string) (string, error) {
 	}
 }
 
-func moduleDependencies(pkg Package, lockfileDir string) ([]Dependency, error) {
-	modUrl, err := rawFileUrl(pkg, lockfileDir, "go.mod")
+func fetchModuleFile(pkg Package, lockfileDir, name string) ([]byte, error) {
+	fileURL, err := rawFileUrl(pkg, lockfileDir, name)
+	if err != nil {
+		return nil, err
+	}
 	if debugOn {
-		log.Printf("Looking for go.mod at %s", modUrl)
+		log.Printf("Looking for %s at %s", name, fileURL)
 	}
+	res, err := http.Get(fileURL)
 	if err != nil {
 		return nil, err
 	}
-	res, err := http.Get(modUrl)
-	if err != nil {
-		return nil, err
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%s: %w", name, os.ErrNotExist)
 	}
-	if res.StatusCode != 200 {
-		msg := fmt.Sprintf("go.mod not available; HTTP status=%d", res.StatusCode)
-		return nil, errors.New(msg)
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s not available; HTTP status=%d", name, res.StatusCode)
 	}
-	modBytes, err := io.ReadAll(res.Body)
-	res.Body.Close()
-	if err != nil {
-		return nil, err
-	}
-	lock, err := readGoMod(modBytes)
-	if err != nil {
-		return nil, err
-	}
-	return lock, nil
+	return io.ReadAll(res.Body)
 }
 
-func readGoMod(data []byte) ([]Dependency, error) {
-	var mods = make(map[string]Dependency)
-	file, err := modfile.Parse("go.mod", data, nil)
+func moduleDependencies(pkg Package, lockfileDir string) ([]Dependency, error) {
+	modBytes, err := fetchModuleFile(pkg, lockfileDir, "go.mod")
 	if err != nil {
 		return nil, err
 	}
-	for _, req := range file.Require {
-		name := req.Mod.Path
-		version := req.Mod.Version
+	file, err := modfile.Parse("go.mod", modBytes, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	requirements := moduleRequirements(file)
+	// Before Go 1.17, go.mod could omit indirect build dependencies.
+	if len(requirements) > 0 && (file.Go == nil || goversion.Compare("go"+file.Go.Version, "go1.17") < 0) {
+		legacy, err := legacyModuleRequirements(pkg, lockfileDir, modBytes, file)
+		if err != nil {
+			log.Printf("WARNING: Could not resolve indirect dependencies for %s: %v", pkg.Id, err)
+		} else {
+			requirements = legacy
+		}
+	}
+	return dependenciesFromModules(requirements)
+}
+
+func moduleRequirements(file *modfile.File) []module.Version {
+	requirements := make([]module.Version, 0, len(file.Require))
+	for _, requirement := range file.Require {
+		requirements = append(requirements, requirement.Mod)
+	}
+	return requirements
+}
+
+func legacyModuleRequirements(pkg Package, lockfileDir string, modBytes []byte, file *modfile.File) ([]module.Version, error) {
+	if len(file.Replace) > 0 {
+		return nil, errors.New("automatic resolution is unavailable for modules with replacements")
+	}
+	sumBytes, err := fetchModuleFile(pkg, lockfileDir, "go.sum")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return resolveLegacyModules(modBytes, sumBytes, file)
+}
+
+func resolveLegacyModules(modBytes, sumBytes []byte, file *modfile.File) ([]module.Version, error) {
+	dir, err := os.MkdirTemp("", "go2port-modules-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), modBytes, 0600); err != nil {
+		return nil, err
+	}
+	if sumBytes != nil {
+		if err := os.WriteFile(filepath.Join(dir, "go.sum"), sumBytes, 0600); err != nil {
+			return nil, err
+		}
+	}
+
+	cmd := exec.Command("go", "list", "-mod=mod", "-m", "-json", "all")
+	cmd.Dir = dir
+	cmd.Env = append(cmd.Environ(), "GO111MODULE=on", "GOFLAGS=", "GOWORK=off", "GOTOOLCHAIN=local")
+	output, err := cmd.Output()
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok {
+			return nil, fmt.Errorf("go list -m: %s", strings.TrimSpace(string(exit.Stderr)))
+		}
+		return nil, fmt.Errorf("go list -m: %w", err)
+	}
+
+	declared := make(map[string]bool, len(file.Require))
+	for _, requirement := range file.Require {
+		declared[requirement.Mod.Path] = true
+	}
+	// A /go.mod checksum alone records metadata. Keep modules with archive
+	// entries and explicit requirements, using the versions selected by Go.
+	// With no archive entries, keep the whole selected graph.
+	archives := make(map[string]bool)
+	for line := range strings.Lines(string(sumBytes)) {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && !strings.HasSuffix(fields[1], "/go.mod") {
+			archives[fields[0]] = true
+		}
+	}
+
+	var requirements []module.Version
+	decoder := json.NewDecoder(bytes.NewReader(output))
+	for {
+		var selected module.Version
+		if err := decoder.Decode(&selected); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, err
+		}
+		if selected.Version != "" && (len(archives) == 0 || declared[selected.Path] || archives[selected.Path]) {
+			requirements = append(requirements, selected)
+		}
+	}
+	return requirements, nil
+}
+
+func dependenciesFromModules(requirements []module.Version) ([]Dependency, error) {
+	mods := make(map[string]Dependency)
+	for _, req := range requirements {
+		name := req.Path
+		version := req.Version
 		if module.IsPseudoVersion(version) {
+			var err error
 			version, err = module.PseudoVersionRev(version)
 			if err != nil {
 				return nil, err
