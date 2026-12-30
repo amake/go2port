@@ -77,6 +77,10 @@ If the project uses a supported lockfile format for dependencies (currently
 `go.mod`, `glide.lock`, `Gopkg.lock`, or `GLOCKFILE`), go2port will also
 automatically add `go.vendors` entries for dependencies.
 
+For modules declaring Go 1.16 or earlier, go2port uses the `go` command on
+`PATH` to resolve indirect dependencies. If resolution fails, go2port prints a
+warning and uses the requirements listed in `go.mod`.
+
 See the [golang PortGroup
 documentation](https://guide.macports.org/#reference.portgroup.golang) for more
 information about specifying dependencies.
